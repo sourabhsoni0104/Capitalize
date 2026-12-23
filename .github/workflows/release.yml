@@ -1,0 +1,88 @@
+name: Release
+
+# Push a tag like v1.1.0 to build, sign, notarize and publish a release.
+#
+# Optional repository secrets (everything still works without them, but the
+# download will be unsigned and macOS will warn people opening it):
+#   DEVELOPER_ID_P12           base64 of a "Developer ID Application" .p12 export
+#   DEVELOPER_ID_P12_PASSWORD  password for that .p12
+#   NOTARY_APPLE_ID            Apple ID email used for notarization
+#   NOTARY_TEAM_ID             10-character Team ID
+#   NOTARY_PASSWORD            app-specific password for that Apple ID
+#   SPARKLE_PRIVATE_KEY        output of `generate_keys --account capitalize -x key.txt`
+#                              (needed for automatic updates)
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    env:
+      HAS_CERT: ${{ secrets.DEVELOPER_ID_P12 != '' }}
+      HAS_SPARKLE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # build number = commit count
+
+      - name: Import Developer ID certificate
+        if: env.HAS_CERT == 'true'
+        env:
+          P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          security create-keychain -p "" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "" "$KEYCHAIN"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+
+      - name: Unit tests
+        run: swift test
+
+      - name: Build
+        run: |
+          [[ "$HAS_CERT" == "true" ]] || export SIGN_IDENTITY=-
+          VERSION="${GITHUB_REF_NAME#v}" ./build.sh
+
+      - name: Package disk image
+        env:
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: ./scripts/make-dmg.sh
+
+      - name: Generate Sparkle appcast
+        if: env.HAS_SPARKLE_KEY == 'true'
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          mkdir -p dist
+          cp build/Capitalize-*.dmg dist/
+          printf '%s' "$SPARKLE_PRIVATE_KEY" > "$RUNNER_TEMP/sparkle_key"
+          .build/artifacts/sparkle/Sparkle/bin/generate_appcast \
+            --ed-key-file "$RUNNER_TEMP/sparkle_key" \
+            --download-url-prefix "https://github.com/${{ github.repository }}/releases/download/${GITHUB_REF_NAME}/" \
+            -o dist/appcast.xml dist
+          rm "$RUNNER_TEMP/sparkle_key"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FILES=(build/Capitalize-*.dmg)
+          [[ -f dist/appcast.xml ]] && FILES+=(dist/appcast.xml)
+          gh release create "$GITHUB_REF_NAME" "${FILES[@]}" \
+            --title "Capitalize ${GITHUB_REF_NAME#v}" --generate-notes
+
+      - name: Checksum for the Homebrew cask
+        run: shasum -a 256 build/Capitalize-*.dmg
